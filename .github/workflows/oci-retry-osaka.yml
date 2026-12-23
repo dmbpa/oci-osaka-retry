@@ -1,0 +1,138 @@
+name: OCI Osaka Retry
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: oci-osaka-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Install OCI SDK
+        run: pip install oci==2.194.0
+
+      - name: Set up OCI credentials from Secrets
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+        run: |
+          for v in OCI_USER OCI_FINGERPRINT OCI_TENANCY OCI_REGION OCI_PRIVATE_KEY OCI_SSH_PUBLIC_KEY; do
+            if [ -z "${!v}" ]; then echo "::error::Secret $v is empty or missing"; exit 1; fi
+          done
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_PRIVATE_KEY" > ~/.oci/oci_api_key.pem
+          chmod 600 ~/.oci/oci_api_key.pem
+          printf '%s\n' "$OCI_SSH_PUBLIC_KEY" > ~/.oci/ssh_public_key.pub
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCI_USER
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY
+          region=$OCI_REGION
+          key_file=/home/runner/.oci/oci_api_key.pem
+          ssh_public_key_file=/home/runner/.oci/ssh_public_key.pub
+          EOF
+          chmod 600 ~/.oci/config
+
+      - name: Run retry script (330 min, then relay)
+        id: run_script
+        continue-on-error: true
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set +e
+          timeout 19800 python oci_retry_osaka.py
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Auto-disable workflow on success
+        if: steps.run_script.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          curl -fsS -X PUT \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPO/actions/workflows/oci-retry-osaka.yml/disable" || {
+            echo "::error::Instance created, but auto-disable failed. Disable manually in Actions tab."
+            exit 1
+          }
+          echo "Workflow auto-disabled"
+
+      - name: Stop chain on script error
+        if: steps.run_script.outcome != 'success' && steps.run_script.outputs.exit_code != '124'
+        env:
+          EXIT_CODE: ${{ steps.run_script.outputs.exit_code }}
+        run: |
+          echo "::error::Script stopped with exit code $EXIT_CODE before time limit; chain stopped. Check the run log, fix, then Run workflow again."
+          exit 1
+
+      - name: Trigger next job (relay)
+        id: relay
+        if: steps.run_script.outputs.exit_code == '124'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+        run: |
+          for attempt in 1 2 3; do
+            if curl -fsS -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/$REPO/actions/workflows/oci-retry-osaka.yml/dispatches" \
+              -d "{\"ref\":\"$REF\"}"; then
+              echo "Next job triggered on $REF"
+              exit 0
+            fi
+            echo "Dispatch attempt $attempt failed" >&2
+            if [ "$attempt" -lt 3 ]; then sleep 15; fi
+          done
+          echo "::error::Relay failed after 3 attempts; chain stopped. Restart manually in Actions tab."
+          exit 1
+
+      - name: Notify on success (optional Telegram)
+        if: always() && steps.run_script.outcome == 'success'
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
+            curl -fsS -X POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage"               -d chat_id="$TG_CHAT"               --data-urlencode text="甲骨文大阪抢机成功！diu-osaka 已创建，去控制台查公网 IP。日志：$RUN_URL" || true
+          fi
+
+      - name: Notify on chain stop (optional Telegram)
+        if: always() && ((steps.run_script.outcome != 'success' && steps.run_script.outputs.exit_code != '124') || steps.relay.outcome == 'failure')
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
+            curl -fsS -X POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage"               -d chat_id="$TG_CHAT"               --data-urlencode text="甲骨文大阪抢机链已停止（报错），需要处理。日志：$RUN_URL" || true
+          fi
