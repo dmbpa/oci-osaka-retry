@@ -21,10 +21,13 @@ Retry policy (measured on this account in Dec 2026):
 """
 
 import datetime
+import json
 import os
 import random
 import sys
 import time
+import urllib.error
+import urllib.request
 
 import oci
 
@@ -44,6 +47,51 @@ def fatal(message):
     """Stop with exit code 2: systemd must not restart-loop on this."""
     print(f"FATAL: {message}", flush=True)
     sys.exit(2)
+
+
+def publish_attempt(attempt, result, state="pending"):
+    """Publish exact attempt count as a public commit status.
+
+    Workflow logs need a logged-in GitHub account even for public
+    repos, so the panel/patrol cannot read Attempt #N from logs.
+    A commit status (context oci-osaka-retry) is publicly readable
+    without auth. Best-effort only: a publish failure must never
+    stop or delay retrying beyond one short request.
+    """
+    token = os.environ.get("GITHUB_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    sha = os.environ.get("GITHUB_SHA", "")
+    if not (token and repo and sha):
+        return
+    run_number = os.environ.get("GITHUB_RUN_NUMBER", "?")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M UTC")
+    description = f"run#{run_number} attempt#{attempt} {result} {stamp}"[:140]
+    payload = {
+        "state": state,
+        "context": "oci-osaka-retry",
+        "description": description,
+    }
+    if run_id:
+        payload["target_url"] = (
+            f"https://github.com/{repo}/actions/runs/{run_id}"
+        )
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/statuses/{sha}",
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response.read()
+    except Exception as e:  # noqa: BLE001 - publish must not break retry
+        print(f"Attempt status publish failed ({type(e).__name__}); continuing.")
 
 
 config = oci.config.from_file()
@@ -382,12 +430,14 @@ def main():
             print(f"Name: {instance.display_name}")
             print(f"State: {instance.lifecycle_state}")
             print("Check the OCI Console for the public IP.")
+            publish_attempt(attempt, "success", "success")
             return
         except oci.exceptions.ServiceError as e:
             message = e.message or str(e)
             text = f"{e.code or ''} {message}".lower()
             if "out of host capacity" in text or "out of capacity" in text:
                 print("Out of capacity, retrying...")
+                publish_attempt(attempt, "out_of_capacity")
                 sleep_with_jitter(interval)
             elif e.status == 429 or e.code == "TooManyRequests":
                 # Adaptive: each 429 lengthens both the backoff and the
@@ -399,6 +449,7 @@ def main():
                     f"Rate limited (429) x{rate_limit_count}, "
                     f"backing off {backoff}s, new interval {interval}s..."
                 )
+                publish_attempt(attempt, "rate_limited_429")
                 sleep_with_jitter(backoff)
             elif e.status and e.status >= 500:
                 print(
@@ -408,11 +459,14 @@ def main():
                 try:
                     if existing_a1_instances():
                         print("An A1 instance now exists; treating as success.")
+                        publish_attempt(attempt, "success_existing", "success")
                         return
                 except Exception:
                     pass
+                publish_attempt(attempt, "transient_5xx")
                 sleep_with_jitter(interval)
             else:
+                publish_attempt(attempt, "fatal_error", "failure")
                 fatal(
                     f"Stopping on non-capacity API error "
                     f"[{e.status} {e.code}]: {message}"
@@ -425,9 +479,11 @@ def main():
             try:
                 if existing_a1_instances():
                     print("An A1 instance now exists; treating as success.")
+                    publish_attempt(attempt, "success_existing", "success")
                     return
             except Exception as check_error:
                 print(f"Existing-instance check failed ({type(check_error).__name__}); continuing.")
+            publish_attempt(attempt, "network_error")
             sleep_with_jitter(interval)
 
 
