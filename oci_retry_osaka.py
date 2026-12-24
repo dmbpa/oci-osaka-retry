@@ -8,11 +8,12 @@ Target: diu-osaka, ap-osaka-1, VM.Standard.A1.Flex 2 OCPU / 12 GB,
 100 GB boot volume at 10 VPUs/GB (Balanced, the free default),
 Ubuntu 24.04 ARM, public subnet with an ephemeral public IPv4.
 
-Retry policy (measured on this account in Dec 2026):
-- Out of host capacity: wait 180s + 0-30s jitter, retry.
-- HTTP 429 / TooManyRequests: adaptive backoff (600s x count,
-  capped 1800s) and the steady interval rises 120s per 429,
-  capped at 420s, for the rest of the run.
+Retry policy (60s trial variant, prepared Dec 2026):
+- Out of host capacity: wait 60s + 0-15s jitter, retry.
+- HTTP 429 / TooManyRequests: back off 600s and step the steady
+  interval down for the rest of the run: 60s -> 90s on the first
+  429, -> 180s on the second, then stay at 180s. Never keep
+  hammering a rate limit.
 - HTTP 5xx / network errors: check nothing was created, then wait
   one interval and retry (transient server-side failures).
 - Any other API error: stop and report instead of looping.
@@ -38,7 +39,7 @@ ARM_OCPUS = 2
 ARM_MEMORY_IN_GBS = 12
 BOOT_VOLUME_SIZE_IN_GBS = 100
 BOOT_VOLUME_VPUS_PER_GB = 10
-RETRY_INTERVAL = 180
+RETRY_INTERVAL = 60
 RATE_LIMIT_BACKOFF = 600
 MAX_TOTAL_VOLUME_GBS = 200
 OPEN_PORTS = [22]
@@ -385,7 +386,7 @@ def try_create_instance(subnet_id, ad_name, image_id):
 
 
 def sleep_with_jitter(base):
-    wait = base + random.randint(0, 30)
+    wait = base + random.randint(0, 15)
     print(f"Waiting {wait}s...")
     time.sleep(wait)
 
@@ -407,7 +408,7 @@ def main():
     rate_limit_count = 0
     while True:
         attempt += 1
-        # Periodic re-checks (cheap, every ~2.5 hours): catch an A1
+        # Periodic re-checks (cheap, every 50 attempts): catch an A1
         # created some other way, and refresh the image ID.
         if attempt > 1 and attempt % 50 == 0:
             try:
@@ -440,11 +441,11 @@ def main():
                 publish_attempt(attempt, "out_of_capacity")
                 sleep_with_jitter(interval)
             elif e.status == 429 or e.code == "TooManyRequests":
-                # Adaptive: each 429 lengthens both the backoff and the
-                # steady interval for the rest of this run.
+                # Step down, never hammer: 1st 429 -> 90s interval,
+                # 2nd -> 180s for the rest of this run; 600s backoff.
                 rate_limit_count += 1
-                interval = min(RETRY_INTERVAL + 120 * rate_limit_count, 420)
-                backoff = min(RATE_LIMIT_BACKOFF * rate_limit_count, 1800)
+                interval = 90 if rate_limit_count == 1 else 180
+                backoff = RATE_LIMIT_BACKOFF
                 print(
                     f"Rate limited (429) x{rate_limit_count}, "
                     f"backing off {backoff}s, new interval {interval}s..."
