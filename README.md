@@ -1,12 +1,22 @@
 # 甲骨文大阪抢机（GitHub Actions 版）
 
 和本地/服务器版是同一个脚本 `oci_retry_osaka.py`：
-diu-osaka、大阪、2 OCPU/12GB、100GB、VPU 10、Ubuntu 24.04、
-只开 22 端口、180 秒+抖动、429 退避 600 秒、防重复与卷额度检查。
+diu-osaka、大阪、2 OCPU/12GB、100GB、VPU 10、Ubuntu 24.04 ARM
+（镜像名须含 aarch64）、只开 22 端口、防重复与卷额度检查。
+
+重试节奏（60 秒自适应）：容量不足等 60 秒 + 0–15 秒抖动再试；
+遇 429 退避 600 秒，且本轮间隔降档——第一次 429 降到 90 秒，
+第二次降到 180 秒并保持到本轮结束，不硬顶限流。
 
 区别只是运行地点：GitHub 的临时 runner。每轮跑 330 分钟，
 到时自动触发下一轮接力；抢到后自动禁用 workflow；
+启动时若已有 A1 实例，按成功退出（退出码 0）并自动禁用；
 配置/API 错误则停链报错，不空转。
+
+尝试次数通过 commit status 公开（面板/巡检免登录可读）：
+context 按轮次轮换为 `oci-osaka-retry-run<N>`（N 为 run 编号），
+避免单个 context 状态数超上限后发布被拒；description 含
+`run#N attempt#M <结果> int#<当前间隔档位秒> missed#<连续发布失败数> HH:MM UTC`。
 
 ## 你要做的
 

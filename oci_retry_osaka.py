@@ -17,14 +17,24 @@ Retry policy (60s trial variant, prepared Dec 2026):
 - HTTP 5xx / network errors: check nothing was created, then wait
   one interval and retry (transient server-side failures).
 - Any other API error: stop and report instead of looping.
-- Stops immediately if an A1 instance already exists, or if existing
-  volumes + 100 GB would exceed the 200 GB free allowance.
+- Exits as success (code 0) if an A1 instance already exists, so the
+  workflow auto-disables instead of reporting a chain failure.
+- Stops if existing volumes + 100 GB would exceed the 200 GB free
+  allowance.
+
+Attempt status is published as a commit status whose context rotates
+per workflow run (oci-osaka-retry-run<N>): GitHub caps the number of
+statuses per context per commit, and a single fixed context stopped
+accepting updates after ~1000 publishes. The description carries the
+current interval tier and the count of consecutive publish failures
+(missed#) so gaps are visible from the next successful publish.
 """
 
 import datetime
 import json
 import os
 import random
+import socket
 import sys
 import time
 import urllib.error
@@ -43,6 +53,9 @@ RETRY_INTERVAL = 60
 RATE_LIMIT_BACKOFF = 600
 MAX_TOTAL_VOLUME_GBS = 200
 OPEN_PORTS = [22]
+PUBLISH_TIMEOUT_SECONDS = 5
+TERMINAL_PUBLISH_ATTEMPTS = 3
+TERMINAL_PUBLISH_RETRY_WAIT_SECONDS = 5
 
 def fatal(message):
     """Stop with exit code 2: systemd must not restart-loop on this."""
@@ -50,27 +63,33 @@ def fatal(message):
     sys.exit(2)
 
 
-def publish_attempt(attempt, result, state="pending"):
-    """Publish exact attempt count as a public commit status.
+# Consecutive publish failures since the last successful publish.
+# Reported as missed# in the next description so a publish outage is
+# visible in the status itself, not only in the (login-walled) logs.
+_publish_missed = 0
 
-    Workflow logs need a logged-in GitHub account even for public
-    repos, so the panel/patrol cannot read Attempt #N from logs.
-    A commit status (context oci-osaka-retry) is publicly readable
-    without auth. Best-effort only: a publish failure must never
-    stop or delay retrying beyond one short request.
-    """
+
+def _publish_once(attempt, result, state, interval):
+    """One publish request. Returns True on success, False on failure."""
+    global _publish_missed
     token = os.environ.get("GITHUB_TOKEN", "")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     sha = os.environ.get("GITHUB_SHA", "")
     if not (token and repo and sha):
-        return
+        return False
     run_number = os.environ.get("GITHUB_RUN_NUMBER", "?")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M UTC")
-    description = f"run#{run_number} attempt#{attempt} {result} {stamp}"[:140]
+    description = (
+        f"run#{run_number} attempt#{attempt} {result} "
+        f"int#{interval} missed#{_publish_missed} {stamp}"
+    )[:140]
     payload = {
         "state": state,
-        "context": "oci-osaka-retry",
+        # Rotate the context per run: GitHub caps statuses per
+        # context per commit, which silently killed publishing
+        # when every run shared one fixed context.
+        "context": f"oci-osaka-retry-run{run_number}",
         "description": description,
     }
     if run_id:
@@ -89,10 +108,59 @@ def publish_attempt(attempt, result, state="pending"):
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(
+            request, timeout=PUBLISH_TIMEOUT_SECONDS
+        ) as response:
             response.read()
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")[:200]
+        except Exception:  # noqa: BLE001 - logging must not break retry
+            body = "<unreadable body>"
+        body = " ".join(body.split())
+        _publish_missed += 1
+        print(
+            f"Attempt status publish failed (HTTP {e.code}: {body}); "
+            f"missed={_publish_missed}, continuing."
+        )
+        return False
     except Exception as e:  # noqa: BLE001 - publish must not break retry
-        print(f"Attempt status publish failed ({type(e).__name__}); continuing.")
+        _publish_missed += 1
+        print(
+            f"Attempt status publish failed "
+            f"({type(e).__name__}: {str(e)[:200]}); "
+            f"missed={_publish_missed}, continuing."
+        )
+        return False
+    _publish_missed = 0
+    return True
+
+
+def publish_attempt(attempt, result, state="pending", interval=RETRY_INTERVAL):
+    """Publish exact attempt count as a public commit status.
+
+    Workflow logs need a logged-in GitHub account even for public
+    repos, so the panel/patrol cannot read Attempt #N from logs.
+    A commit status (context oci-osaka-retry-run<N>, rotating per
+    run) is publicly readable without auth. Best-effort only: a
+    publish failure must never stop retrying. Terminal states
+    (success/failure) are attempted up to 3 times, 5s apart, so the
+    final status survives a transient publish failure.
+    """
+    if not (
+        os.environ.get("GITHUB_TOKEN")
+        and os.environ.get("GITHUB_REPOSITORY")
+        and os.environ.get("GITHUB_SHA")
+    ):
+        return False
+    if state in ("success", "failure"):
+        for try_number in range(1, TERMINAL_PUBLISH_ATTEMPTS + 1):
+            if _publish_once(attempt, result, state, interval):
+                return True
+            if try_number < TERMINAL_PUBLISH_ATTEMPTS:
+                time.sleep(TERMINAL_PUBLISH_RETRY_WAIT_SECONDS)
+        return False
+    return _publish_once(attempt, result, state, interval)
 
 
 config = oci.config.from_file()
@@ -145,16 +213,22 @@ def existing_a1_instances():
     ]
 
 
-def check_no_existing_a1():
+def check_no_existing_a1(attempt=0, interval=RETRY_INTERVAL):
     found = existing_a1_instances()
     if found:
         states = ", ".join(
             f"{i.display_name}({i.lifecycle_state})" for i in found
         )
-        fatal(
-            f"Existing A1 instance(s) found: {states}. Stopping to avoid "
-            "a duplicate or paid instance."
+        # The goal already exists (created by an earlier run whose
+        # success publish was lost, or by hand): exit as success so
+        # the workflow auto-disables, instead of failing the chain
+        # and leaving the relay to be restarted into the same wall.
+        print(
+            f"Existing A1 instance(s) found: {states}. "
+            "Treating as success; exiting with code 0."
         )
+        publish_attempt(attempt, "success_existing", "success", interval)
+        sys.exit(0)
 
 
 def check_volume_budget(ad_names):
@@ -208,9 +282,22 @@ def get_ubuntu_arm_image():
         retry_strategy=oci.retry.DEFAULT_RETRY_STRATEGY,
     ).data
     images = [i for i in images if i.lifecycle_state == "AVAILABLE"]
-    if not images:
-        fatal(f"Ubuntu {UBUNTU_VERSION} ARM image not found.")
-    return images[0].id
+    # Assert on the name as well as the shape filter: never launch
+    # an x86_64 image on A1 if the shape filter ever misbehaves.
+    arm_images = [
+        i
+        for i in images
+        if "aarch64" in (getattr(i, "display_name", "") or "").lower()
+    ]
+    if not arm_images:
+        names = ", ".join(
+            getattr(i, "display_name", "?") or "?" for i in images[:5]
+        )
+        fatal(
+            f"Ubuntu {UBUNTU_VERSION} aarch64 image not found "
+            f"(available images: {names or 'none'})."
+        )
+    return arm_images[0].id
 
 
 def ensure_network():
@@ -298,6 +385,42 @@ def ensure_network():
             )
         ).data
         print("Created subnet (retry-subnet)")
+
+    # Validate the route table actually attached to the subnet, not
+    # only the VCN default checked above: a subnet bound to a custom
+    # table without a default route would get a public IP that is
+    # unreachable. Missing default route -> add it (same self-heal
+    # as the default table); default route pointing elsewhere ->
+    # fatal rather than hijacking someone else's routing.
+    subnet_route_table_id = (
+        getattr(subnet, "route_table_id", None) or vcn.default_route_table_id
+    )
+    subnet_route_table = network.get_route_table(
+        subnet_route_table_id, retry_strategy=retry
+    ).data
+    subnet_rules = list(subnet_route_table.route_rules or [])
+    subnet_default_rules = [
+        r for r in subnet_rules if r.destination == "0.0.0.0/0"
+    ]
+    if not subnet_default_rules:
+        subnet_rules.append(
+            oci.core.models.RouteRule(
+                destination="0.0.0.0/0", network_entity_id=ig.id
+            )
+        )
+        network.update_route_table(
+            subnet_route_table_id,
+            oci.core.models.UpdateRouteTableDetails(route_rules=subnet_rules),
+        )
+        print("Added default route to subnet route table via internet gateway")
+    elif not any(r.network_entity_id == ig.id for r in subnet_default_rules):
+        fatal(
+            "Subnet route table default route 0.0.0.0/0 points somewhere "
+            "other than the internet gateway; fix the retry-subnet "
+            "route table manually."
+        )
+    else:
+        print("Subnet route table default route via internet gateway ok")
 
     # Open ports on the security list(s) actually attached to the subnet.
     for sl_id in subnet.security_list_ids or [vcn.default_security_list_id]:
@@ -391,6 +514,26 @@ def sleep_with_jitter(base):
     time.sleep(wait)
 
 
+def is_connection_error(error):
+    """True only for connection-class launch failures worth retrying.
+
+    Covers builtin connection/timeout errors, DNS failures, the OCI
+    SDK's RequestException wrapper, and requests/urllib3 connection
+    errors if they bubble up unwrapped. Anything else (programming
+    errors, client-side validation, ...) must stop the chain loudly
+    instead of looping forever disguised as a network problem.
+    """
+    if isinstance(error, (ConnectionError, TimeoutError, socket.gaierror)):
+        return True
+    request_exception = getattr(oci.exceptions, "RequestException", None)
+    if request_exception is not None and isinstance(error, request_exception):
+        return True
+    module = type(error).__module__ or ""
+    return module.split(".")[0] in ("requests", "urllib3") and type(
+        error
+    ).__name__ in ("ConnectionError", "Timeout", "ConnectTimeout", "ReadTimeout")
+
+
 def main():
     print("Checking for existing A1 instances...")
     check_no_existing_a1()
@@ -412,7 +555,7 @@ def main():
         # created some other way, and refresh the image ID.
         if attempt > 1 and attempt % 50 == 0:
             try:
-                check_no_existing_a1()
+                check_no_existing_a1(attempt, interval)
                 check_volume_budget(ad_names)
                 image_id = get_ubuntu_arm_image()
             except SystemExit:
@@ -431,14 +574,14 @@ def main():
             print(f"Name: {instance.display_name}")
             print(f"State: {instance.lifecycle_state}")
             print("Check the OCI Console for the public IP.")
-            publish_attempt(attempt, "success", "success")
+            publish_attempt(attempt, "success", "success", interval)
             return
         except oci.exceptions.ServiceError as e:
             message = e.message or str(e)
             text = f"{e.code or ''} {message}".lower()
             if "out of host capacity" in text or "out of capacity" in text:
                 print("Out of capacity, retrying...")
-                publish_attempt(attempt, "out_of_capacity")
+                publish_attempt(attempt, "out_of_capacity", interval=interval)
                 sleep_with_jitter(interval)
             elif e.status == 429 or e.code == "TooManyRequests":
                 # Step down, never hammer: 1st 429 -> 90s interval,
@@ -450,7 +593,7 @@ def main():
                     f"Rate limited (429) x{rate_limit_count}, "
                     f"backing off {backoff}s, new interval {interval}s..."
                 )
-                publish_attempt(attempt, "rate_limited_429")
+                publish_attempt(attempt, "rate_limited_429", interval=interval)
                 sleep_with_jitter(backoff)
             elif e.status and e.status >= 500:
                 print(
@@ -460,31 +603,39 @@ def main():
                 try:
                     if existing_a1_instances():
                         print("An A1 instance now exists; treating as success.")
-                        publish_attempt(attempt, "success_existing", "success")
+                        publish_attempt(attempt, "success_existing", "success", interval)
                         return
                 except Exception:
                     pass
-                publish_attempt(attempt, "transient_5xx")
+                publish_attempt(attempt, "transient_5xx", interval=interval)
                 sleep_with_jitter(interval)
             else:
-                publish_attempt(attempt, "fatal_error", "failure")
+                publish_attempt(attempt, "fatal_error", "failure", interval)
                 fatal(
                     f"Stopping on non-capacity API error "
                     f"[{e.status} {e.code}]: {message}"
                 )
         except Exception as e:
+            if not is_connection_error(e):
+                # Not a connection problem: looping would hide a real
+                # bug/config error forever. Stop loudly instead.
+                publish_attempt(attempt, "fatal_error", "failure", interval)
+                fatal(
+                    f"Stopping on non-connection launch error "
+                    f"({type(e).__name__}): {e}"
+                )
             print(
-                f"Network/other error ({type(e).__name__}); "
+                f"Connection error ({type(e).__name__}); "
                 "checking whether an instance was created..."
             )
             try:
                 if existing_a1_instances():
                     print("An A1 instance now exists; treating as success.")
-                    publish_attempt(attempt, "success_existing", "success")
+                    publish_attempt(attempt, "success_existing", "success", interval)
                     return
             except Exception as check_error:
                 print(f"Existing-instance check failed ({type(check_error).__name__}); continuing.")
-            publish_attempt(attempt, "network_error")
+            publish_attempt(attempt, "network_error", interval=interval)
             sleep_with_jitter(interval)
 
 
